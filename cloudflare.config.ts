@@ -49,6 +49,8 @@ export default defineConfig(({ isPreview, mode }) => {
         ),
         USE_PAYMENT_LINKS: bindings.text(String(false)),
         MARKETPLACE_CHECKOUT_ENABLED: bindings.text("false"),
+        PRINTIFY_API_TOKEN: bindings.secret(),
+        PRINTIFY_SHOP_ID: bindings.text("29995499"),
         PRINTFUL_API_TOKEN: bindings.secret(),
         PRINTFUL_STORE_ID: bindings.text("19117823"),
         STRIPE_SECRET_KEY: bindings.secret(),

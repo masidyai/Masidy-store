@@ -67,7 +67,7 @@ export function parseCheckoutItems(value: unknown): CheckoutCartItem[] | null {
   const items: CheckoutCartItem[] = []
   for (const candidate of value) {
     if (!isRecord(candidate)) return null
-    const productId = positiveIntegerString(candidate.productId)
+    const productId = productIdentifier(candidate.productId)
     const variantId = positiveIntegerString(candidate.variantId)
     const quantity = candidate.quantity
     if (
@@ -421,6 +421,12 @@ function positiveIntegerString(value: unknown): string | null {
   if (typeof value !== 'string' && typeof value !== 'number') return null
   const stringValue = String(value)
   return /^\d+$/.test(stringValue) && Number(stringValue) > 0 ? stringValue : null
+}
+
+function productIdentifier(value: unknown): string | null {
+  if (typeof value !== 'string' && typeof value !== 'number') return null
+  const identifier = String(value)
+  return /^[A-Za-z0-9_-]{1,100}$/.test(identifier) ? identifier : null
 }
 
 function safeText(value: unknown, maxLength: number): string {

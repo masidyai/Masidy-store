@@ -1,16 +1,15 @@
 import { NextResponse } from 'next/server'
 import { env } from 'cloudflare:workers'
 import {
-  estimatePrintfulOrderCosts,
-  getPrintfulCustomerTotals,
-  getPrintfulItemPrice,
-  getPricedCheckoutItems,
-  getPrintfulShippingRates,
+  calculatePrintifyTax,
+  getPrintifyShippingRates,
+  getPrintifySubtotal,
+  getPricedPrintifyItems,
   parseCheckoutAddress,
   parseCheckoutItems,
-  PRINTFUL_MARKUP_CENTS_PER_ITEM,
-} from '@/lib/checkout/printful'
-import { isPrintfulShippingCountry } from '@/lib/checkout/shipping-countries'
+} from '@/lib/checkout/printify'
+import { getPrintifyToken, resolvePrintifyShopId } from '@/lib/printify/client'
+import { StripeTaxError } from '@/lib/checkout/stripe-tax'
 
 export async function POST(request: Request) {
   let body: unknown
@@ -28,90 +27,62 @@ export async function POST(request: Request) {
   if (!items || !address) {
     return NextResponse.json({ message: 'Please enter a valid cart and shipping address.' }, { status: 400 })
   }
-  if (!isPrintfulShippingCountry(address.country)) {
-    return NextResponse.json({ message: 'Shipping is not available for this country.' }, { status: 400 })
-  }
 
-  const token = env.PRINTFUL_API_TOKEN
-  if (!token) {
-    return NextResponse.json({ message: 'Product pricing is temporarily unavailable.' }, { status: 503 })
+  const stripeSecret = env.STRIPE_SECRET_KEY
+  if (!stripeSecret) {
+    return NextResponse.json({ message: 'Checkout is temporarily unavailable.' }, { status: 503 })
   }
 
   try {
-    const pricedItems = await getPricedCheckoutItems(items, token, env.PRINTFUL_STORE_ID)
-    const rates = await getPrintfulShippingRates(pricedItems, address, token, env.PRINTFUL_STORE_ID)
-    const primaryRate = rates[0]
-    if (!primaryRate) {
+    const token = getPrintifyToken()
+    const shopId = await resolvePrintifyShopId(token)
+    const pricedItems = await getPricedPrintifyItems(items, token, shopId)
+    const rates = await getPrintifyShippingRates(pricedItems, address, token, shopId)
+    if (rates.length === 0) {
       return NextResponse.json(
         { message: 'No shipping methods are available for this address and cart.' },
         { status: 422 },
       )
     }
 
-    const itemPrices = await Promise.all(
-      pricedItems.map((item) =>
-        getPrintfulItemPrice(item, address, token, env.PRINTFUL_STORE_ID, primaryRate.id),
-      ),
-    )
-    if (itemPrices.length !== pricedItems.length || itemPrices.some((price) => !Number.isInteger(price))) {
-      throw new Error('Printful returned incomplete item prices.')
-    }
-    const totalQuantity = pricedItems.reduce((sum, item) => sum + item.quantity, 0)
-    const itemSubtotalCents = pricedItems.reduce(
-      (sum, item, index) => {
-        const priceCents = itemPrices[index]
-        if (priceCents === undefined) throw new Error('Printful returned an incomplete item price.')
-        return sum + priceCents * item.quantity
-      },
-      0,
-    )
+    const subtotalCents = getPrintifySubtotal(pricedItems)
     const estimates = await Promise.all(rates.map(async (rate) => {
-      const estimate = await estimatePrintfulOrderCosts(
-        pricedItems,
-        address,
-        rate.id,
-        token,
-        env.PRINTFUL_STORE_ID,
-      )
-      const totals = getPrintfulCustomerTotals(estimate, totalQuantity)
+      const tax = await calculatePrintifyTax(pricedItems, address, rate.amountCents, stripeSecret)
       return {
         ...rate,
-        currency: totals.currency,
-        amountCents: totals.shippingCents,
-        taxCents: totals.taxCents,
-        digitizationCents: totals.digitizationCents,
-        otherFeesCents: totals.otherFeesCents,
-        subtotalCents: totals.subtotalCents,
-        adjustmentCents: totals.subtotalCents - itemSubtotalCents,
-        totalCents: totals.totalCents,
+        taxCents: tax.taxCents,
+        digitizationCents: 0,
+        otherFeesCents: 0,
+        subtotalCents,
+        adjustmentCents: 0,
+        totalCents: tax.totalCents,
       }
     }))
 
-    const primaryEstimate = estimates[0]
-    if (!primaryEstimate) throw new Error('Printful returned no usable order estimate.')
-
     return NextResponse.json({
-      currency: primaryEstimate.currency,
-      subtotalCents: primaryEstimate.subtotalCents,
-      adjustmentCents: primaryEstimate.subtotalCents - itemSubtotalCents,
-      markupCents: PRINTFUL_MARKUP_CENTS_PER_ITEM * totalQuantity,
-      items: pricedItems.map(({ id, title, color, size, quantity }, index) => ({
-        id,
-        title,
-        color,
-        size,
-        priceCents: itemPrices[index],
-        quantity,
+      currency: 'USD',
+      subtotalCents,
+      adjustmentCents: 0,
+      markupCents: 0,
+      items: pricedItems.map((item) => ({
+        id: item.id,
+        title: item.title,
+        color: item.color,
+        size: item.size,
+        priceCents: item.priceCents,
+        quantity: item.quantity,
       })),
       rates: estimates,
     })
   } catch (error) {
-    console.error('[Checkout] Printful shipping quote failed:', error)
+    console.error('[Checkout] Printify shipping quote failed:', error)
     return NextResponse.json(
       {
-        message: 'Could not calculate your order costs. Please check the address and try again.',
+        message: error instanceof StripeTaxError
+          ? error.message
+          : 'Could not calculate your order costs. Please check the address and try again.',
       },
-      { status: 502 },
+      { status: error instanceof StripeTaxError ? error.status : 502 },
     )
   }
 }

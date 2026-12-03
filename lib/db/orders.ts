@@ -5,7 +5,7 @@ export interface Order {
   id: string
   userId: string
   stripeSessionId?: string
-  printfulOrderId?: string
+  fulfillmentOrderId?: string
   email: string
   status: 'pending' | 'confirmed' | 'failed' | 'canceled'
   items: OrderItem[]
@@ -60,7 +60,7 @@ export async function createOrder(order: Omit<Order, 'id' | 'createdAt' | 'updat
       created_at, updated_at
     ) VALUES (
       ${id}, ${order.userId},
-      ${order.stripeSessionId || null}, ${order.printfulOrderId || null}, ${order.email}, ${order.status},
+      ${order.stripeSessionId || null}, ${order.fulfillmentOrderId || null}, ${order.email}, ${order.status},
       ${JSON.stringify(order.items)}, ${order.subtotal}, ${order.shippingCost},
       ${order.tax}, ${order.total}, ${order.currency},
       ${order.shippingAddress ? JSON.stringify(order.shippingAddress) : null},
@@ -84,16 +84,16 @@ export async function setOrderStripeSessionId(orderId: string, stripeSessionId: 
   `
 }
 
-export async function setOrderPrintfulOrderId(orderId: string, printfulOrderId: string) {
+export async function setOrderFulfillmentOrderId(orderId: string, fulfillmentOrderId: string) {
   const result = await sql<{ printful_order_id: string | null }>`
     UPDATE orders
-    SET printful_order_id = COALESCE(printful_order_id, ${printfulOrderId}),
+    SET printful_order_id = COALESCE(printful_order_id, ${fulfillmentOrderId}),
         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
     WHERE id = ${orderId}
     RETURNING printful_order_id
   `
   const savedId = result.rows[0]?.printful_order_id
-  if (!savedId || savedId !== printfulOrderId) {
+  if (!savedId || savedId !== fulfillmentOrderId) {
     throw new Error('Could not link the fulfillment order to the paid order.')
   }
 }
@@ -185,7 +185,7 @@ function parseOrderRow(row: OrderRow): Order {
     id: row.id,
     userId: row.user_id,
     stripeSessionId: row.stripe_session_id ?? undefined,
-    printfulOrderId: row.printful_order_id ?? undefined,
+    fulfillmentOrderId: row.printful_order_id ?? undefined,
     email: row.email,
     status: row.status,
     items,

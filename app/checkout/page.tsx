@@ -357,7 +357,7 @@ export default function CheckoutPage() {
               </div>
               {!selectedRate && (
                 <p className="text-xs text-muted-foreground">
-                  Shipping, setup fees, and taxes are confirmed before payment.
+                  Shipping and taxes are confirmed before payment.
                 </p>
               )}
             </div>

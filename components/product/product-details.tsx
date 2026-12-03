@@ -16,24 +16,41 @@ export function ProductDetails({ product }: { product: Product }) {
   const hasColors = product.options.colors.length > 1
   const hasSizes = product.options.sizes.length > 1 || product.options.sizes[0] !== 'One Size'
 
-  const [color, setColor] = useState(product.options.colors[0]?.name ?? '')
-  const [size, setSize] = useState(product.options.sizes[0] ?? '')
+  const [color, setColor] = useState(
+    product.variants[0]?.color ?? product.options.colors[0]?.name ?? '',
+  )
+  const [size, setSize] = useState(
+    product.variants[0]?.size ?? product.options.sizes[0] ?? '',
+  )
   const [added, setAdded] = useState(false)
 
   const selectedVariant = useMemo(
-    () => findVariant(product, color, size) ?? product.variants[0],
+    () => findVariant(product, color, size),
     [product, color, size],
+  )
+  const displayVariant = useMemo(
+    () => selectedVariant ?? product.variants.find((v) => v.color === color) ?? product.variants[0],
+    [selectedVariant, product, color],
   )
 
   // Notify gallery when variant changes
   useEffect(() => {
-    if (selectedVariant?.image) {
+    if (displayVariant?.image) {
       const event = new CustomEvent('variant-changed', {
-        detail: { image: selectedVariant.image },
+        detail: { image: displayVariant.image },
       })
       window.dispatchEvent(event)
     }
-  }, [selectedVariant])
+  }, [displayVariant])
+
+  function handleSelectColor(nextColor: string) {
+    setColor(nextColor)
+    const match = findVariant(product, nextColor, size)
+    if (!match || !match.available) {
+      const fallback = product.variants.find((v) => v.color === nextColor && v.available)
+      if (fallback) setSize(fallback.size)
+    }
+  }
 
   // Sizes available for the selected color
   const availabilityForColor = useMemo(() => {
@@ -52,7 +69,7 @@ export function ProductDetails({ product }: { product: Product }) {
     setTimeout(() => setAdded(false), 1800)
   }
 
-  const soldOut = selectedVariant ? !selectedVariant.available : false
+  const soldOut = !selectedVariant || !selectedVariant.available
 
   return (
     <div className="flex flex-col">
@@ -63,13 +80,13 @@ export function ProductDetails({ product }: { product: Product }) {
         {product.title}
       </h1>
       <p className="mt-2 text-xl font-medium tabular-nums sm:mt-3 sm:text-2xl">
-        {formatPrice(selectedVariant?.price ?? product.priceRange.min, product.priceRange.currency)}
+        {formatPrice(displayVariant?.price ?? product.priceRange.min, product.priceRange.currency)}
       </p>
       <p className="mt-1 text-xs text-muted-foreground">
         Shipping, taxes, and any setup fees are calculated at checkout.
       </p>
 
-      <p className="mt-4 text-xs leading-relaxed text-muted-foreground sm:mt-6 sm:text-sm">{product.description}</p>
+      <p className="mt-4 whitespace-pre-line text-xs leading-relaxed text-muted-foreground sm:mt-6 sm:text-sm">{product.description}</p>
 
       {hasColors && (
         <div className="mt-6 sm:mt-8">
@@ -82,7 +99,7 @@ export function ProductDetails({ product }: { product: Product }) {
               <button
                 key={c.name}
                 type="button"
-                onClick={() => setColor(c.name)}
+                onClick={() => handleSelectColor(c.name)}
                 aria-label={c.name}
                 aria-pressed={color === c.name}
                 className={cn(

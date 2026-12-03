@@ -2,18 +2,19 @@ import { NextResponse } from 'next/server'
 import { env } from 'cloudflare:workers'
 import { getCurrentUser } from '@/lib/auth/session'
 import {
-  fromMinorUnits,
-  estimatePrintfulOrderCosts,
-  getPrintfulCustomerTotals,
-  getPrintfulItemPrice,
-  getPricedCheckoutItems,
-  getPrintfulShippingRates,
+  calculatePrintifyTax,
+  getPrintifyShippingRates,
+  getPrintifyShippingMethod,
+  getPrintifySubtotal,
+  getPricedPrintifyItems,
   parseCheckoutAddress,
   parseCheckoutItems,
-  type PricedCheckoutItem,
-  type PrintfulShippingRate,
-} from '@/lib/checkout/printful'
-import { isPrintfulShippingCountry } from '@/lib/checkout/shipping-countries'
+  type PrintifyPricedItem,
+  type PrintifyShippingRate,
+} from '@/lib/checkout/printify'
+import { fromMinorUnits } from '@/lib/checkout/money'
+import { StripeTaxError, type StripeTaxCalculation } from '@/lib/checkout/stripe-tax'
+import { getPrintifyToken, resolvePrintifyShopId } from '@/lib/printify/client'
 import { createOrder, setOrderStripeSessionId, updateOrderStatus } from '@/lib/db/orders'
 import { getMarketplaceCommissionRatesBps } from '@/lib/marketplace/db'
 import { getActiveResellerReferral } from '@/lib/marketplace/referrals'
@@ -42,6 +43,7 @@ export async function POST(request: Request) {
   const address = parseCheckoutAddress(body.shippingAddress)
   const email = typeof body.email === 'string' ? body.email.trim() : ''
   const shippingRateId = typeof body.shippingRateId === 'string' ? body.shippingRateId : ''
+  const shippingMethod = getPrintifyShippingMethod(shippingRateId)
   const expectedShippingCents = body.expectedShippingCents
   const expectedTotalCents = body.expectedTotalCents
   const expectedCurrency = typeof body.expectedCurrency === 'string'
@@ -53,72 +55,53 @@ export async function POST(request: Request) {
     !address ||
     !email ||
     email !== address.email ||
-    !shippingRateId ||
+    shippingMethod === null ||
     typeof expectedShippingCents !== 'number' ||
     !Number.isInteger(expectedShippingCents) ||
     expectedShippingCents < 0 ||
     typeof expectedTotalCents !== 'number' ||
     !Number.isInteger(expectedTotalCents) ||
     expectedTotalCents < 1 ||
-    !/^[A-Z]{3}$/.test(expectedCurrency)
+    expectedCurrency !== 'USD'
   ) {
     return NextResponse.json({ message: 'Please check your shipping and payment details.' }, { status: 400 })
   }
-  if (!isPrintfulShippingCountry(address.country)) {
-    return NextResponse.json({ message: 'Shipping is not available for this country.' }, { status: 400 })
-  }
 
-  const secretKey = env.STRIPE_SECRET_KEY
-  const printfulToken = env.PRINTFUL_API_TOKEN
-  if (!secretKey || !printfulToken) {
+  const stripeSecret = env.STRIPE_SECRET_KEY
+  if (!stripeSecret) {
     return NextResponse.json({ message: 'Checkout is temporarily unavailable.' }, { status: 503 })
   }
 
-  let pricedItems: PricedCheckoutItem[]
-  let rate: PrintfulShippingRate | undefined
-  let totals: ReturnType<typeof getPrintfulCustomerTotals> | undefined
-  let printfulCostMinor = 0
-  let itemPrices: number[] = []
+  let pricedItems: PrintifyPricedItem[] | undefined
+  let rate: PrintifyShippingRate | undefined
+  let tax: StripeTaxCalculation | undefined
+  let subtotalCents = 0
   try {
-    pricedItems = await getPricedCheckoutItems(items, printfulToken, env.PRINTFUL_STORE_ID)
-    const rates = await getPrintfulShippingRates(
-      pricedItems,
-      address,
-      printfulToken,
-      env.PRINTFUL_STORE_ID,
+    const printifyToken = getPrintifyToken()
+    const shopId = await resolvePrintifyShopId(printifyToken)
+    pricedItems = await getPricedPrintifyItems(items, printifyToken, shopId)
+    const rates = await getPrintifyShippingRates(pricedItems, address, printifyToken, shopId)
+    rate = rates.find((candidate) =>
+      candidate.id === shippingRateId && candidate.amountCents === expectedShippingCents,
     )
-    rate = rates.find((candidate) => candidate.id === shippingRateId)
     if (rate) {
-      const estimate = await estimatePrintfulOrderCosts(
-        pricedItems,
-        address,
-        rate.id,
-        printfulToken,
-        env.PRINTFUL_STORE_ID,
-      )
-      const quantity = pricedItems.reduce((sum, item) => sum + item.quantity, 0)
-      totals = getPrintfulCustomerTotals(estimate, quantity)
-      printfulCostMinor = estimate.totalCents
-      itemPrices = await Promise.all(
-        pricedItems.map((item) =>
-          getPrintfulItemPrice(item, address, printfulToken, env.PRINTFUL_STORE_ID, rate.id),
-        ),
-      )
-      if (itemPrices.some((price) => !Number.isInteger(price))) {
-        throw new Error('Printful returned incomplete item prices.')
-      }
+      subtotalCents = getPrintifySubtotal(pricedItems)
+      tax = await calculatePrintifyTax(pricedItems, address, rate.amountCents, stripeSecret)
     }
   } catch (error) {
-    console.error('[Checkout] Could not verify Printful prices and shipping:', error)
-    return NextResponse.json({ message: 'Could not verify shipping. Please try again.' }, { status: 502 })
+    console.error('[Checkout] Could not verify Printify prices and shipping:', error)
+    return NextResponse.json(
+      { message: error instanceof StripeTaxError ? error.message : 'Could not verify shipping. Please try again.' },
+      { status: error instanceof StripeTaxError ? error.status : 502 },
+    )
   }
 
   if (
+    !pricedItems ||
     !rate ||
-    !totals ||
-    totals.shippingCents !== expectedShippingCents ||
-    totals.currency !== expectedCurrency ||
-    totals.totalCents !== expectedTotalCents
+    !tax ||
+    tax.currency !== expectedCurrency ||
+    tax.totalCents !== expectedTotalCents
   ) {
     return NextResponse.json(
       { message: 'Shipping or tax prices changed. Please calculate them again.' },
@@ -141,24 +124,23 @@ export async function POST(request: Request) {
       resellerRateBps: commissionSettings?.reseller_rate_bps ?? undefined,
       email,
       status: 'pending',
-      items: pricedItems.map(({ printfulVariantId: _printfulVariantId, priceCents: _priceCents, ...item }, index) => {
-        const priceCents = itemPrices[index]
-        if (priceCents === undefined) throw new Error('Printful returned an incomplete item price.')
-        return {
-          ...item,
-          price: fromMinorUnits(priceCents, totals.currency),
-          currency: totals.currency,
-        }
-      }),
-      subtotal: fromMinorUnits(
-        totals.totalCents - totals.shippingCents - totals.taxCents,
-        totals.currency,
-      ),
-      shippingCost: fromMinorUnits(totals.shippingCents, totals.currency),
-      tax: fromMinorUnits(totals.taxCents, totals.currency),
-      total: fromMinorUnits(totals.totalCents, totals.currency),
-      currency: totals.currency,
-      printfulCostMinor,
+      items: pricedItems.map((item) => ({
+        id: item.id,
+        productId: item.productId,
+        variantId: item.variantId,
+        title: item.title,
+        color: item.color,
+        size: item.size,
+        image: item.image,
+        price: fromMinorUnits(item.priceCents, tax.currency),
+        quantity: item.quantity,
+        currency: tax.currency,
+      })),
+      subtotal: fromMinorUnits(subtotalCents, tax.currency),
+      shippingCost: fromMinorUnits(rate.amountCents, tax.currency),
+      tax: fromMinorUnits(tax.taxCents, tax.currency),
+      total: fromMinorUnits(tax.totalCents, tax.currency),
+      currency: tax.currency,
       shippingAddress: {
         ...address,
         state: address.state ?? '',
@@ -171,13 +153,14 @@ export async function POST(request: Request) {
   }
 
   const params = new URLSearchParams()
-  params.set('amount', String(totals.totalCents))
-  params.set('currency', totals.currency.toLowerCase())
+  params.set('amount', String(tax.totalCents))
+  params.set('currency', tax.currency.toLowerCase())
   params.set('automatic_payment_methods[enabled]', 'true')
   params.set('receipt_email', email)
   params.set('metadata[order_id]', order.id)
-  params.set('metadata[shipping_rate_id]', rate.id)
-  params.set('metadata[checkout_flow]', 'printful_cost_plus')
+  params.set('metadata[shipping_method]', String(shippingMethod))
+  params.set('metadata[tax_calculation_id]', tax.id)
+  params.set('metadata[checkout_flow]', 'printify')
   params.set('metadata[fulfillment_mode]', 'automatic')
   params.set('shipping[name]', address.name)
   params.set('shipping[address][line1]', address.address1)
@@ -193,7 +176,7 @@ export async function POST(request: Request) {
     response = await fetch('https://api.stripe.com/v1/payment_intents', {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${secretKey}`,
+        Authorization: `Bearer ${stripeSecret}`,
         'Content-Type': 'application/x-www-form-urlencoded',
       },
       body: params.toString(),
@@ -242,8 +225,8 @@ export async function POST(request: Request) {
   return NextResponse.json({
     clientSecret: paymentIntent.client_secret,
     orderId: order.id,
-    totalCents: totals.totalCents,
-    currency: totals.currency,
+    totalCents: tax.totalCents,
+    currency: tax.currency,
   })
 }
 

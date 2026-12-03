@@ -34,6 +34,10 @@ test('checkout parsing accepts international addresses without optional postal f
 
   assert.equal(items?.[0]?.quantity, 2)
   assert.equal('price' in (items?.[0] ?? {}), false)
+  assert.equal(
+    parseCheckoutItems([{ productId: '5b05842f3921c9547531758d', variantId: '84', quantity: 1 }])?.[0]?.productId,
+    '5b05842f3921c9547531758d',
+  )
   assert.equal(address?.country, 'EG')
   assert.equal(address?.state, undefined)
   assert.equal(address?.zip, undefined)

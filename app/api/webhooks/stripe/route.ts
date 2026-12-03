@@ -4,8 +4,10 @@ import { env } from 'cloudflare:workers'
 import { sql } from '@/lib/db/client'
 import { verifyStripeSignature } from '@/lib/stripe/webhook-signature'
 import { recordStripeTaxTransaction } from '@/lib/checkout/stripe-tax'
-import { getOrderById, setOrderPrintfulOrderId } from '@/lib/db/orders'
+import { getOrderById, setOrderFulfillmentOrderId } from '@/lib/db/orders'
 import { submitPaidOrder } from '@/lib/printful/orders'
+import { submitPaidOrderToPrintify } from '@/lib/printify/orders'
+import { resolvePrintifyShopId } from '@/lib/printify/client'
 import { createSecureId } from '@/lib/crypto'
 import { retrieveStripePaymentFinancials } from '@/lib/stripe/marketplace-payments'
 import {
@@ -173,17 +175,46 @@ async function handlePaymentIntentSucceeded(paymentIntent: any) {
         throw new Error('Paid order could not be matched to its payment.')
       }
 
-      const printfulOrderId = await submitPaidOrder(
+      const fulfillmentOrderId = await submitPaidOrder(
         order,
         shippingMethod,
         token,
         env.PRINTFUL_STORE_ID,
       )
-      await setOrderPrintfulOrderId(orderId, printfulOrderId)
-      console.log('[Webhook] Fulfillment order submitted:', orderId, printfulOrderId)
+      await setOrderFulfillmentOrderId(orderId, fulfillmentOrderId)
+      console.log('[Webhook] Fulfillment order submitted:', orderId, fulfillmentOrderId)
     }
 
-    if (paymentIntent.metadata?.checkout_flow === 'payment_element') {
+    if (
+      paymentIntent.metadata?.checkout_flow === 'printify' &&
+      paymentIntent.metadata?.fulfillment_mode === 'automatic'
+    ) {
+      const shippingMethod = Number(paymentIntent.metadata.shipping_method)
+      const token = env.PRINTIFY_API_TOKEN
+      if (!Number.isInteger(shippingMethod) || !token) {
+        throw new Error('Paid order is missing Printify fulfillment configuration.')
+      }
+
+      const order = await getOrderById(orderId)
+      if (!order || order.stripeSessionId !== paymentIntent.id) {
+        throw new Error('Paid order could not be matched to its payment.')
+      }
+
+      const shopId = await resolvePrintifyShopId(token)
+      const fulfillmentOrderId = await submitPaidOrderToPrintify(
+        order,
+        shippingMethod,
+        token,
+        shopId,
+      )
+      await setOrderFulfillmentOrderId(orderId, fulfillmentOrderId)
+      console.log('[Webhook] Printify order sent to production:', orderId, fulfillmentOrderId)
+    }
+
+    if (
+      paymentIntent.metadata?.checkout_flow === 'payment_element' ||
+      paymentIntent.metadata?.checkout_flow === 'printify'
+    ) {
       const calculationId = paymentIntent.metadata.tax_calculation_id
       if (typeof calculationId !== 'string' || !env.STRIPE_SECRET_KEY) {
         throw new Error('Stripe Tax calculation or secret is missing for the paid order.')
